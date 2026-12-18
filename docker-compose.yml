@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: vpl
+      POSTGRES_USER: vpl_user
+      POSTGRES_PASSWORD: vpl_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - vpl_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vpl_user -d vpl"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: 3000
+      DATABASE_URL: postgres://vpl_user:vpl_password@db:5432/vpl
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in your .env file}
+      ADMIN_NAME: ${ADMIN_NAME:-VPL Super Admin}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in your .env file}
+      MAX_PLAYERS: ${MAX_PLAYERS:-100}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+    ports:
+      - "3000:3000"
+volumes:
+  vpl_postgres_data:
