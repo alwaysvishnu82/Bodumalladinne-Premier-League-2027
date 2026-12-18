@@ -47,6 +47,7 @@ app.use(express.static(path.join(here, "../public")));
 // For Railway production, configure persistent volume.
 
 const uploadDir = path.join(here, "../public/uploads");
+console.log("PLAYER PHOTO UPLOAD DIRECTORY:", uploadDir);
 
 fs.mkdirSync(uploadDir, { recursive: true });
 
