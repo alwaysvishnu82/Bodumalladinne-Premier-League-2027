@@ -561,9 +561,12 @@ app.post("/api/auction/settle", authenticate, requireAdmin, async (req,res) => {
 
 // Admin-only manual assignment: convert an UNSOLD or pending player to SOLD.
 app.post("/api/auction/manual-sale", authenticate, requireAdmin, async (req,res) => {
-  const playerId=Number(req.body.player_id), teamId=Number(req.body.team_id), price=Number(req.body.final_price);
-  if (![playerId,teamId,price].every(Number.isInteger) || playerId<1 || teamId<1 || price<1)
-    return res.status(400).json({error:"Choose a player, team and a positive whole-number sale price."});
+  const playerId=Number(req.body.player_id), teamId=Number(req.body.team_id);
+  const rawPrice=req.body.final_price;
+  // Price is optional for manual corrections/assignments. Blank means 0 points.
+  const price=(rawPrice===undefined || rawPrice===null || String(rawPrice).trim()==="") ? 0 : Number(rawPrice);
+  if (!Number.isInteger(playerId) || playerId<1 || !Number.isInteger(teamId) || teamId<1 || !Number.isInteger(price) || price<0)
+    return res.status(400).json({error:"Choose a player and team. Price must be a whole number of 0 or more."});
   const client=await pool.connect();
   try {
     await client.query("BEGIN");
