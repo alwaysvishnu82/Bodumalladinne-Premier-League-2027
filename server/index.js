@@ -328,6 +328,10 @@ async function initializeAuctionUpgrade() {
   // auction data and avoids changing settings once bidding/settlement has begun.
   await pool.query(`UPDATE auction_state SET purse_per_team=100000,squad_limit=20,updated_at=NOW()
     WHERE id=1 AND NOT EXISTS(SELECT 1 FROM auction_sales) AND NOT EXISTS(SELECT 1 FROM auction_bids)`);
+  // One-time compatibility migration: upgrade the previous default (15)
+  // to 20 without changing any other custom squad limit or auction records.
+  await pool.query(`UPDATE auction_state SET squad_limit=20,updated_at=NOW()
+    WHERE id=1 AND squad_limit=15`);
 }
 
 // Public, read-only live auction feed. Intentionally unauthenticated so anyone
