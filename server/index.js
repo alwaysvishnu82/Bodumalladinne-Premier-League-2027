@@ -548,6 +548,33 @@ app.post("/api/auction/settle", authenticate, requireAdmin, async (req,res) => {
   } catch(e) { await client.query("ROLLBACK"); throw e; } finally { client.release(); }
 });
 
+// Admin-only manual assignment: convert an UNSOLD or pending player to SOLD.
+app.post("/api/auction/manual-sale", authenticate, requireAdmin, async (req,res) => {
+  const playerId=Number(req.body.player_id), teamId=Number(req.body.team_id), price=Number(req.body.final_price);
+  if (![playerId,teamId,price].every(Number.isInteger) || playerId<1 || teamId<1 || price<1)
+    return res.status(400).json({error:"Choose a player, team and a positive whole-number sale price."});
+  const client=await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const a=await client.query("SELECT squad_limit,purse_per_team FROM auction_state WHERE id=1 FOR UPDATE");
+    if(!a.rowCount){await client.query("ROLLBACK");return res.status(400).json({error:"Auction settings are missing."});}
+    const p=await client.query(`SELECT id FROM players WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`,[playerId]);
+    if(!p.rowCount){await client.query("ROLLBACK");return res.status(404).json({error:"Player not found or inactive."});}
+    const t=await client.query("SELECT id FROM teams WHERE id=$1",[teamId]);
+    if(!t.rowCount){await client.query("ROLLBACK");return res.status(404).json({error:"Team not found."});}
+    const old=await client.query("SELECT status FROM auction_sales WHERE player_id=$1 FOR UPDATE",[playerId]);
+    if(old.rows[0]?.status==='SOLD'){await client.query("ROLLBACK");return res.status(409).json({error:"This player is already SOLD. Edit the existing sale instead."});}
+    const fin=await client.query(`SELECT COALESCE(SUM(final_price),0)::int AS spent,COUNT(*)::int AS cnt FROM auction_sales WHERE team_id=$1 AND status='SOLD'`,[teamId]);
+    if(fin.rows[0].cnt>=a.rows[0].squad_limit){await client.query("ROLLBACK");return res.status(409).json({error:"This team has reached its squad limit."});}
+    if(fin.rows[0].spent+price>a.rows[0].purse_per_team){await client.query("ROLLBACK");return res.status(409).json({error:"This sale would exceed the team's remaining purse."});}
+    await client.query(`INSERT INTO auction_sales(player_id,team_id,final_price,status,settled_by)
+      VALUES($1,$2,$3,'SOLD',$4) ON CONFLICT(player_id) DO UPDATE SET team_id=EXCLUDED.team_id,final_price=EXCLUDED.final_price,status='SOLD',settled_by=EXCLUDED.settled_by,created_at=NOW()`,[playerId,teamId,price,req.user.id]);
+    await client.query("DELETE FROM auction_bids WHERE player_id=$1",[playerId]);
+    await client.query("COMMIT");
+    res.json({ok:true,message:"Player assigned to team as SOLD."});
+  } catch(e){await client.query("ROLLBACK");throw e;} finally{client.release();}
+});
+
 app.get("/api/summary", authenticate, async (_req,res) => {
   const r = await pool.query(`
     SELECT COUNT(*) FILTER (WHERE deleted_at IS NULL)::int AS registered,
