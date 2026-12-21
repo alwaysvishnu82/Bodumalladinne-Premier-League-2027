@@ -114,7 +114,7 @@ app.post("/api/users", authenticate, requireAdmin, async (req,res) => {
   const username = clean(req.body.username,60).toLowerCase();
   const password = String(req.body.password || "");
   const role = req.body.role === "admin" ? "admin" : "captain";
-  if (!name || !/^[a-z0-9._-]{3,60}$/.test(username)) return res.status(400).json({ error:"Enter a name and username (3â60 letters, numbers, dot, dash or underscore)." });
+  if (!name || !/^[a-z0-9._-]{3,60}$/.test(username)) return res.status(400).json({ error:"Enter a name and username (3–60 letters, numbers, dot, dash or underscore)." });
   if (password.length < 10) return res.status(400).json({ error:"Password must be at least 10 characters." });
   try {
     const hash = await bcrypt.hash(password,12);
@@ -324,8 +324,9 @@ async function initializeAuctionUpgrade() {
     );
     CREATE INDEX IF NOT EXISTS idx_vpl_auction_draw_round_bucket ON vpl_auction_draw(round_no,bucket_no,picked);
   `);
-  // Set the requested 100,000 purse only before any bidding or settlement exists.
-  await pool.query(`UPDATE auction_state SET purse_per_team=100000,updated_at=NOW()
+  // Set defaults only before auction activity exists. This preserves all existing
+  // auction data and avoids changing settings once bidding/settlement has begun.
+  await pool.query(`UPDATE auction_state SET purse_per_team=100000,squad_limit=20,updated_at=NOW()
     WHERE id=1 AND NOT EXISTS(SELECT 1 FROM auction_sales) AND NOT EXISTS(SELECT 1 FROM auction_bids)`);
 }
 
@@ -445,7 +446,7 @@ app.post("/api/auction/next-round", authenticate, requireAdmin, async (_req,res)
 
 app.put("/api/auction/settings", authenticate, requireAdmin, async (req,res) => {
   const purse = Number(req.body.purse_per_team), limit = Number(req.body.squad_limit), increment = Number(req.body.bid_increment);
-  if (![purse,limit,increment].every(Number.isInteger) || purse<1 || limit<1 || limit>60 || increment<1) return res.status(400).json({error:"Enter valid purse, squad limit and bid increment."});
+  if (![purse,limit,increment].every(Number.isInteger) || purse<1 || limit<1 || limit>20 || increment<1) return res.status(400).json({error:"Squad size must be between 1 and 20. Enter valid purse and bid increment values."});
   const r = await pool.query(`UPDATE auction_state SET purse_per_team=$1,squad_limit=$2,bid_increment=$3,updated_at=NOW() WHERE id=1 RETURNING *`,[purse,limit,increment]);
   res.json({state:r.rows[0]});
 });
