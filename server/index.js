@@ -175,6 +175,7 @@ app.post("/api/players", authenticate, upload.single("photo"), async (req,res) =
       RETURNING *`,
       [p.full_name,p.age,p.phone,p.village_area,p.batting_style,p.bowling_style,p.player_role,p.wicketkeeper,p.notes,p.photo_url,req.user.id]);
     await client.query("COMMIT");
+    await refreshAuctionStatus(pool);
     res.status(201).json({ player:r.rows[0] });
   } catch (err) {
     await client.query("ROLLBACK");
@@ -216,6 +217,7 @@ app.delete("/api/players/:id", authenticate, requireAdmin, async (req,res) => {
     await client.query("UPDATE players SET deleted_at=NOW(),deleted_by=$1 WHERE id=$2", [req.user.id,req.params.id]);
     await client.query("INSERT INTO player_audit_log(player_id,action,actor_user_id,player_snapshot) VALUES($1,'DELETE',$2,$3::jsonb)", [player.id,req.user.id,JSON.stringify(player)]);
     await client.query("COMMIT");
+    await refreshAuctionStatus(pool);
     res.json({ deleted:{ id:player.id, full_name:player.full_name } });
   } catch (err) {
     await client.query("ROLLBACK");
@@ -314,8 +316,12 @@ async function initializeAuctionUpgrade() {
       current_round INTEGER NOT NULL DEFAULT 1,
       current_bucket INTEGER NOT NULL DEFAULT 1,
       prepared BOOLEAN NOT NULL DEFAULT FALSE,
+      auction_status TEXT NOT NULL DEFAULT 'NOT_STARTED',
+      completed_at TIMESTAMPTZ,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE vpl_auction_meta ADD COLUMN IF NOT EXISTS auction_status TEXT NOT NULL DEFAULT 'NOT_STARTED';
+    ALTER TABLE vpl_auction_meta ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
     INSERT INTO vpl_auction_meta(id) VALUES(1) ON CONFLICT(id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS vpl_auction_draw (
       id BIGSERIAL PRIMARY KEY, round_no INTEGER NOT NULL, bucket_no SMALLINT NOT NULL,
@@ -332,6 +338,32 @@ async function initializeAuctionUpgrade() {
   // to 20 without changing any other custom squad limit or auction records.
   await pool.query(`UPDATE auction_state SET squad_limit=20,updated_at=NOW()
     WHERE id=1 AND squad_limit=15`);
+  // Reconcile status from existing records on every startup. No player, team,
+  // bid, or sale rows are changed by this status calculation.
+  await refreshAuctionStatus(pool);
+}
+
+// Persist auction lifecycle state. A player is settled when an auction_sales
+// row exists with SOLD or UNSOLD status. Deleted players are excluded.
+async function refreshAuctionStatus(db=pool) {
+  const r = await db.query(`
+    SELECT COUNT(*) FILTER (WHERE p.deleted_at IS NULL)::int AS total_players,
+      COUNT(*) FILTER (WHERE p.deleted_at IS NULL AND s.status IN ('SOLD','UNSOLD'))::int AS settled_players,
+      BOOL_OR(m.prepared) AS prepared
+    FROM players p
+    LEFT JOIN auction_sales s ON s.player_id=p.id
+    CROSS JOIN vpl_auction_meta m
+    WHERE m.id=1
+  `);
+  const row=r.rows[0] || {};
+  const total=Number(row.total_players||0), settled=Number(row.settled_players||0);
+  const status=total>0 && settled===total ? 'COMPLETED' : (row.prepared || settled>0 ? 'IN_PROGRESS' : 'NOT_STARTED');
+  await db.query(`UPDATE vpl_auction_meta SET auction_status=$1,
+    completed_at=CASE WHEN $1='COMPLETED' THEN COALESCE(completed_at,NOW()) ELSE NULL END,
+    updated_at=NOW() WHERE id=1`,[status]);
+  if(status==='COMPLETED') await db.query(`UPDATE auction_state SET is_active=FALSE,current_player_id=NULL,updated_at=NOW() WHERE id=1`);
+  return {auction_status:status,completed_at:status==='COMPLETED' ? (await db.query('SELECT completed_at FROM vpl_auction_meta WHERE id=1')).rows[0]?.completed_at : null,
+    total_players:total,settled_players:settled,pending_players:Math.max(0,total-settled)};
 }
 
 // Public, read-only live auction feed. Intentionally unauthenticated so anyone
@@ -355,7 +387,7 @@ app.get("/api/public/live", async (_req,res) => {
     pool.query(`SELECT p.full_name AS player_name,s.status,s.final_price,t.team_name,s.created_at
       FROM auction_sales s JOIN players p ON p.id=s.player_id LEFT JOIN teams t ON t.id=s.team_id
       ORDER BY s.created_at DESC LIMIT 1`),
-    pool.query(`SELECT current_round,current_bucket FROM vpl_auction_meta WHERE id=1`),
+    pool.query(`SELECT current_round,current_bucket,auction_status,completed_at,(SELECT COUNT(*)::int FROM players p WHERE p.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM auction_sales s WHERE s.player_id=p.id AND s.status IN ('SOLD','UNSOLD'))) AS pending_players FROM vpl_auction_meta WHERE id=1`),
     pool.query(`SELECT p.full_name AS player_name,s.status,s.final_price,t.team_name FROM auction_sales s JOIN players p ON p.id=s.player_id LEFT JOIN teams t ON t.id=s.team_id ORDER BY s.created_at DESC`),
     pool.query(`SELECT s.team_id,p.full_name AS player_name,p.player_role,p.village_area,p.photo_url,s.final_price
       FROM auction_sales s JOIN players p ON p.id=s.player_id
@@ -381,7 +413,7 @@ app.get("/api/auction", authenticate, async (req,res) => {
     pool.query(`SELECT p.id,p.full_name,p.player_role,p.village_area,p.photo_url FROM players p
       WHERE p.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM auction_sales s WHERE s.player_id=p.id)
       ORDER BY p.full_name`),
-    pool.query(`SELECT current_round,current_bucket,prepared FROM vpl_auction_meta WHERE id=1`),
+    pool.query(`SELECT current_round,current_bucket,prepared,auction_status,completed_at,(SELECT COUNT(*)::int FROM players p WHERE p.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM auction_sales s WHERE s.player_id=p.id AND s.status IN ('SOLD','UNSOLD'))) AS pending_players FROM vpl_auction_meta WHERE id=1`),
     // Include both never-auctioned players and players explicitly marked UNSOLD.
     // The normal availablePlayers list intentionally excludes all settled records.
     pool.query(`SELECT p.id,p.full_name,p.player_role,p.village_area,s.status AS previous_status
@@ -412,7 +444,7 @@ app.post("/api/auction/prepare", authenticate, requireAdmin, async (_req,res) =>
     const ps=await client.query(`SELECT p.id FROM players p WHERE p.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM auction_sales s WHERE s.player_id=p.id) ORDER BY RANDOM()`);
     if(!ps.rowCount){await client.query("ROLLBACK");return res.status(400).json({error:"No eligible registered players are available."});}
     for(let i=0;i<ps.rows.length;i++) await client.query("INSERT INTO vpl_auction_draw(round_no,bucket_no,player_id) VALUES(1,$1,$2) ON CONFLICT DO NOTHING",[(i%4)+1,ps.rows[i].id]);
-    await client.query("UPDATE vpl_auction_meta SET current_round=1,current_bucket=1,prepared=TRUE,updated_at=NOW() WHERE id=1");
+    await client.query("UPDATE vpl_auction_meta SET current_round=1,current_bucket=1,prepared=TRUE,auction_status='IN_PROGRESS',completed_at=NULL,updated_at=NOW() WHERE id=1");
     await client.query("COMMIT");res.json({ok:true,players:ps.rowCount,buckets:4});
   } catch(e){await client.query("ROLLBACK");throw e;} finally{client.release();}
 });
@@ -453,7 +485,7 @@ app.post("/api/auction/next-round", authenticate, requireAdmin, async (_req,res)
   if(!ps.rowCount){await client.query("ROLLBACK");return res.status(400).json({error:"There are no unsold players for another round."});}
   await client.query("DELETE FROM auction_bids WHERE player_id IN (SELECT player_id FROM auction_sales WHERE status='UNSOLD')");
   for(let i=0;i<ps.rows.length;i++) await client.query("INSERT INTO vpl_auction_draw(round_no,bucket_no,player_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[round,(i%4)+1,ps.rows[i].id]);
-  await client.query("UPDATE vpl_auction_meta SET current_round=$1,current_bucket=1,prepared=TRUE,updated_at=NOW() WHERE id=1",[round]);
+  await client.query("UPDATE vpl_auction_meta SET current_round=$1,current_bucket=1,prepared=TRUE,auction_status='IN_PROGRESS',completed_at=NULL,updated_at=NOW() WHERE id=1",[round]);
   await client.query("UPDATE auction_state SET current_player_id=NULL,is_active=FALSE,updated_at=NOW() WHERE id=1");
   await client.query("COMMIT");res.json({ok:true,round,players:ps.rowCount});
  }catch(e){await client.query("ROLLBACK");throw e;}finally{client.release();}
@@ -555,7 +587,8 @@ app.post("/api/auction/settle", authenticate, requireAdmin, async (req,res) => {
     }
     await client.query("UPDATE auction_state SET is_active=FALSE,updated_at=NOW() WHERE id=1");
     await client.query("COMMIT");
-    res.json({status,winning});
+    const auctionCompletion=await refreshAuctionStatus(pool);
+    res.json({status,winning,auctionCompletion});
   } catch(e) { await client.query("ROLLBACK"); throw e; } finally { client.release(); }
 });
 
@@ -585,7 +618,8 @@ app.post("/api/auction/manual-sale", authenticate, requireAdmin, async (req,res)
       VALUES($1,$2,$3,'SOLD',$4) ON CONFLICT(player_id) DO UPDATE SET team_id=EXCLUDED.team_id,final_price=EXCLUDED.final_price,status='SOLD',settled_by=EXCLUDED.settled_by,created_at=NOW()`,[playerId,teamId,price,req.user.id]);
     await client.query("DELETE FROM auction_bids WHERE player_id=$1",[playerId]);
     await client.query("COMMIT");
-    res.json({ok:true,message:"Player assigned to team as SOLD."});
+    const auctionCompletion=await refreshAuctionStatus(pool);
+    res.json({ok:true,message:"Player assigned to team as SOLD.",auctionCompletion});
   } catch(e){await client.query("ROLLBACK");throw e;} finally{client.release();}
 });
 
