@@ -339,14 +339,15 @@ async function initializeAuctionUpgrade() {
 // account data, or any write capability.
 app.get("/api/public/live", async (_req,res) => {
   res.set({"Cache-Control":"no-store, no-cache, must-revalidate, proxy-revalidate", "Pragma":"no-cache", "Expires":"0"});
-  const [state,teams,recentBids,latestResult,meta,results] = await Promise.all([
+  const [state,teams,recentBids,latestResult,meta,results,squads] = await Promise.all([
     pool.query(`SELECT a.is_active,a.current_player_id,a.purse_per_team,a.squad_limit,a.bid_increment,
       a.updated_at,p.full_name AS player_name,p.player_role,p.village_area,p.photo_url
       FROM auction_state a LEFT JOIN players p ON p.id=a.current_player_id WHERE a.id=1`),
-    pool.query(`SELECT t.id,t.team_name,t.logo_url,
+    pool.query(`SELECT t.id,t.team_name,t.logo_url,u.full_name AS captain_name,
+      (SELECT p.photo_url FROM players p WHERE p.deleted_at IS NULL AND LOWER(TRIM(p.full_name))=LOWER(TRIM(u.full_name)) AND COALESCE(p.photo_url,'')<>'' ORDER BY p.id DESC LIMIT 1) AS captain_photo_url,
       COALESCE((SELECT SUM(s.final_price) FROM auction_sales s WHERE s.team_id=t.id AND s.status='SOLD'),0)::int AS spent,
       COALESCE((SELECT COUNT(*) FROM auction_sales s WHERE s.team_id=t.id AND s.status='SOLD'),0)::int AS squad_count
-      FROM teams t ORDER BY t.id`),
+      FROM teams t LEFT JOIN users u ON u.id=t.captain_user_id ORDER BY t.id`),
     pool.query(`SELECT t.team_name,b.bid_amount,b.created_at
       FROM auction_bids b JOIN teams t ON t.id=b.team_id
       JOIN auction_state a ON a.id=1 AND b.player_id=a.current_player_id
@@ -355,16 +356,20 @@ app.get("/api/public/live", async (_req,res) => {
       FROM auction_sales s JOIN players p ON p.id=s.player_id LEFT JOIN teams t ON t.id=s.team_id
       ORDER BY s.created_at DESC LIMIT 1`),
     pool.query(`SELECT current_round,current_bucket FROM vpl_auction_meta WHERE id=1`),
-    pool.query(`SELECT p.full_name AS player_name,s.status,s.final_price,t.team_name FROM auction_sales s JOIN players p ON p.id=s.player_id LEFT JOIN teams t ON t.id=s.team_id ORDER BY s.created_at DESC`)
+    pool.query(`SELECT p.full_name AS player_name,s.status,s.final_price,t.team_name FROM auction_sales s JOIN players p ON p.id=s.player_id LEFT JOIN teams t ON t.id=s.team_id ORDER BY s.created_at DESC`),
+    pool.query(`SELECT s.team_id,p.full_name AS player_name,p.player_role,p.village_area,p.photo_url,s.final_price
+      FROM auction_sales s JOIN players p ON p.id=s.player_id
+      WHERE s.status='SOLD' AND s.team_id IS NOT NULL AND p.deleted_at IS NULL
+      ORDER BY s.team_id, p.player_role, p.full_name`)
   ]);
   const a=state.rows[0] || null;
   const highest=recentBids.rows[0] || null;
-  res.json({state:a,teams:teams.rows,recentBids:recentBids.rows,highestBid:highest,latestResult:latestResult.rows[0]||null,round:meta.rows[0]||{current_round:1,current_bucket:1},results:results.rows,serverTime:new Date().toISOString()});
+  res.json({state:a,teams:teams.rows.map(t=>({...t,squad:squads.rows.filter(p=>Number(p.team_id)===Number(t.id))})),recentBids:recentBids.rows,highestBid:highest,latestResult:latestResult.rows[0]||null,round:meta.rows[0]||{current_round:1,current_bucket:1},results:results.rows,serverTime:new Date().toISOString()});
 });
 
 // ---------------- MINI AUCTION ----------------
 app.get("/api/auction", authenticate, async (req,res) => {
-  const [state,teams,sales,players,meta] = await Promise.all([
+  const [state,teams,sales,players,meta,manualSalePlayers] = await Promise.all([
     pool.query(`SELECT a.*,p.full_name AS player_name,p.player_role,p.village_area,p.photo_url
       FROM auction_state a LEFT JOIN players p ON p.id=a.current_player_id WHERE a.id=1`),
     pool.query(`SELECT t.id,t.team_name,t.logo_url,t.captain_user_id,u.full_name AS captain_name,
@@ -376,7 +381,13 @@ app.get("/api/auction", authenticate, async (req,res) => {
     pool.query(`SELECT p.id,p.full_name,p.player_role,p.village_area,p.photo_url FROM players p
       WHERE p.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM auction_sales s WHERE s.player_id=p.id)
       ORDER BY p.full_name`),
-    pool.query(`SELECT current_round,current_bucket,prepared FROM vpl_auction_meta WHERE id=1`)
+    pool.query(`SELECT current_round,current_bucket,prepared FROM vpl_auction_meta WHERE id=1`),
+    // Include both never-auctioned players and players explicitly marked UNSOLD.
+    // The normal availablePlayers list intentionally excludes all settled records.
+    pool.query(`SELECT p.id,p.full_name,p.player_role,p.village_area,s.status AS previous_status
+      FROM players p LEFT JOIN auction_sales s ON s.player_id=p.id
+      WHERE p.deleted_at IS NULL AND (s.player_id IS NULL OR s.status='UNSOLD')
+      ORDER BY CASE WHEN s.status='UNSOLD' THEN 0 ELSE 1 END,p.full_name`)
   ]);
   const current = state.rows[0];
   let highest = null;
@@ -387,7 +398,7 @@ app.get("/api/auction", authenticate, async (req,res) => {
     highest = b.rows[0] || null;
   }
   const myTeam = req.user.role === "captain" ? teams.rows.find(t=>Number(t.captain_user_id)===Number(req.user.id)) || null : null;
-  res.json({state:current,teams:teams.rows,sales:sales.rows,availablePlayers:players.rows,highestBid:highest,myTeam,round:meta.rows[0]||{current_round:1,current_bucket:1,prepared:false}});
+  res.json({state:current,teams:teams.rows,sales:sales.rows,availablePlayers:players.rows,manualSalePlayers:manualSalePlayers.rows,highestBid:highest,myTeam,round:meta.rows[0]||{current_round:1,current_bucket:1,prepared:false}});
 });
 
 // Admin prepares a balanced random draw: four buckets differ by at most one player.
