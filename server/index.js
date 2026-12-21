@@ -367,11 +367,11 @@ app.get("/api/auction", authenticate, async (req,res) => {
   const [state,teams,sales,players,meta] = await Promise.all([
     pool.query(`SELECT a.*,p.full_name AS player_name,p.player_role,p.village_area,p.photo_url
       FROM auction_state a LEFT JOIN players p ON p.id=a.current_player_id WHERE a.id=1`),
-    pool.query(`SELECT t.id,t.team_name,t.logo_url,t.captain_user_id,
+    pool.query(`SELECT t.id,t.team_name,t.logo_url,t.captain_user_id,u.full_name AS captain_name,
       COALESCE((SELECT SUM(s.final_price) FROM auction_sales s WHERE s.team_id=t.id AND s.status='SOLD'),0)::int AS spent,
       COALESCE((SELECT COUNT(*) FROM auction_sales s WHERE s.team_id=t.id AND s.status='SOLD'),0)::int AS squad_count
-      FROM teams t ORDER BY t.id`),
-    pool.query(`SELECT s.id,s.player_id,p.full_name AS player_name,s.team_id,t.team_name,s.final_price,s.status,s.created_at
+      FROM teams t LEFT JOIN users u ON u.id=t.captain_user_id ORDER BY t.id`),
+    pool.query(`SELECT s.id,s.player_id,p.full_name AS player_name,p.player_role,p.village_area,s.team_id,t.team_name,s.final_price,s.status,s.created_at
       FROM auction_sales s JOIN players p ON p.id=s.player_id LEFT JOIN teams t ON t.id=s.team_id ORDER BY s.created_at DESC`),
     pool.query(`SELECT p.id,p.full_name,p.player_role,p.village_area,p.photo_url FROM players p
       WHERE p.deleted_at IS NULL AND NOT EXISTS(SELECT 1 FROM auction_sales s WHERE s.player_id=p.id)
