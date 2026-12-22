@@ -316,10 +316,12 @@ async function initializeAuctionUpgrade() {
       prepared BOOLEAN NOT NULL DEFAULT FALSE,
       auction_status TEXT NOT NULL DEFAULT 'IN_PROGRESS',
       completed_at TIMESTAMPTZ,
+      purse_upgrade_applied BOOLEAN NOT NULL DEFAULT FALSE,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     ALTER TABLE vpl_auction_meta ADD COLUMN IF NOT EXISTS auction_status TEXT NOT NULL DEFAULT 'IN_PROGRESS';
     ALTER TABLE vpl_auction_meta ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
+    ALTER TABLE vpl_auction_meta ADD COLUMN IF NOT EXISTS purse_upgrade_applied BOOLEAN NOT NULL DEFAULT FALSE;
     INSERT INTO vpl_auction_meta(id) VALUES(1) ON CONFLICT(id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS vpl_auction_draw (
       id BIGSERIAL PRIMARY KEY, round_no INTEGER NOT NULL, bucket_no SMALLINT NOT NULL,
@@ -328,10 +330,30 @@ async function initializeAuctionUpgrade() {
     );
     CREATE INDEX IF NOT EXISTS idx_vpl_auction_draw_round_bucket ON vpl_auction_draw(round_no,bucket_no,picked);
   `);
-  // Set defaults only before auction activity exists. This preserves all existing
-  // auction data and avoids changing settings once bidding/settlement has begun.
-  await pool.query(`UPDATE auction_state SET purse_per_team=100000,squad_limit=20,updated_at=NOW()
-    WHERE id=1 AND NOT EXISTS(SELECT 1 FROM auction_sales) AND NOT EXISTS(SELECT 1 FROM auction_bids)`);
+  // One-time purse correction requested by the admin: set the total purse to
+  // 130,000 points per team. The marker prevents this migration from overwriting
+  // any future purse setting after the first successful startup.
+  const purseClient = await pool.connect();
+  try {
+    await purseClient.query('BEGIN');
+    const meta = await purseClient.query(
+      'SELECT purse_upgrade_applied FROM vpl_auction_meta WHERE id=1 FOR UPDATE'
+    );
+    if (meta.rows[0] && !meta.rows[0].purse_upgrade_applied) {
+      await purseClient.query(
+        'UPDATE auction_state SET purse_per_team=130000,updated_at=NOW() WHERE id=1'
+      );
+      await purseClient.query(
+        'UPDATE vpl_auction_meta SET purse_upgrade_applied=TRUE,updated_at=NOW() WHERE id=1'
+      );
+    }
+    await purseClient.query('COMMIT');
+  } catch (err) {
+    await purseClient.query('ROLLBACK');
+    throw err;
+  } finally {
+    purseClient.release();
+  }
   // One-time compatibility migration: upgrade the previous default (15)
   // to 20 without changing any other custom squad limit or auction records.
   await pool.query(`UPDATE auction_state SET squad_limit=20,updated_at=NOW()
