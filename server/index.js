@@ -316,7 +316,6 @@ async function initializeAuctionUpgrade() {
       prepared BOOLEAN NOT NULL DEFAULT FALSE,
       auction_status TEXT NOT NULL DEFAULT 'IN_PROGRESS',
       completed_at TIMESTAMPTZ,
-      purse_bonus_applied BOOLEAN NOT NULL DEFAULT FALSE,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     ALTER TABLE vpl_auction_meta ADD COLUMN IF NOT EXISTS auction_status TEXT NOT NULL DEFAULT 'IN_PROGRESS';
@@ -333,11 +332,6 @@ async function initializeAuctionUpgrade() {
   // auction data and avoids changing settings once bidding/settlement has begun.
   await pool.query(`UPDATE auction_state SET purse_per_team=100000,squad_limit=20,updated_at=NOW()
     WHERE id=1 AND NOT EXISTS(SELECT 1 FROM auction_sales) AND NOT EXISTS(SELECT 1 FROM auction_bids)`);
-  // One-time purse increase: add 30,000 to each team's total purse exactly once.
-  // The marker prevents repeated increases on Railway restarts/redeployments.
-  await pool.query(`UPDATE auction_state SET purse_per_team=purse_per_team+30000,updated_at=NOW()
-    WHERE id=1 AND EXISTS(SELECT 1 FROM vpl_auction_meta WHERE id=1 AND purse_bonus_applied=FALSE)`);
-  await pool.query(`UPDATE vpl_auction_meta SET purse_bonus_applied=TRUE,updated_at=NOW() WHERE id=1 AND purse_bonus_applied=FALSE`);
   // One-time compatibility migration: upgrade the previous default (15)
   // to 20 without changing any other custom squad limit or auction records.
   await pool.query(`UPDATE auction_state SET squad_limit=20,updated_at=NOW()
